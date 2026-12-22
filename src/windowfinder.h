@@ -4,11 +4,12 @@
 #include <QRect>
 #include <QString>
 
-// A visible top-level window and its visible descendants, in global physical pixels.
+// A visible top-level window (or panel) and its visible children in Z-order (topmost first),
+// in global physical pixels.
 struct WindowNode
 {
     QRect rect;
-    QList<QRect> children;
+    QList<WindowNode> children;
 };
 
 // Visible top-level windows of other processes, topmost first.
@@ -21,8 +22,15 @@ QRect foregroundWindowRect();
 // Whether another application fills its monitor, including the taskbar area.
 bool foregroundAppIsFullscreen();
 
-// Smallest region under pos within the topmost window containing it; empty if none does.
+// Topmost visible region under pos (respecting window and child Z-order); empty if none does.
 QRect smallestRegionAt(const QList<WindowNode> &windows, const QPoint &pos);
+
+// Candidate regions under pos from topmost/innermost outward to parent and underlying windows.
+QList<QRect> regionsAt(const QList<WindowNode> &windows, const QPoint &pos);
+
+// Clusters visible UI elements inside a transparent full-work-area shell overlay (such as the
+// Windows 11 Start menu and its companion panel) into separate cards, ignoring backdrop fillers.
+QList<WindowNode> groupOverlayRegions(const QList<QRect> &elements, const QRect &container);
 
 struct CaptureWindow
 {

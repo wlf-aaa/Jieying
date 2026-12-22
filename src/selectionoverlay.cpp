@@ -1,3 +1,7 @@
+#include <windows.h>
+#include <objbase.h>
+#include <shobjidl.h>
+
 #include "selectionoverlay.h"
 
 #include "config.h"
@@ -13,6 +17,7 @@
 #include <QPainterPath>
 #include <QPlainTextEdit>
 #include <QScreen>
+#include <QWheelEvent>
 #include <QWindow>
 #include <QtConcurrent>
 #include <QtMath>
@@ -34,6 +39,53 @@ constexpr int kMagnifierZoom = 8;
 constexpr qreal kStrokeWidths[] = {2, 4, 8};
 constexpr qreal kFontSizes[] = {14, 20, 30};
 constexpr qreal kMosaicCells[] = {6, 10, 16};
+
+ITaskbarList *cachedTaskbarList()
+{
+    static ITaskbarList *taskbar = []() -> ITaskbarList * {
+        ITaskbarList *list = nullptr;
+        if (FAILED(CoCreateInstance(CLSID_TaskbarList, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&list))) || !list)
+            return nullptr;
+        if (FAILED(list->HrInit())) {
+            list->Release();
+            return nullptr;
+        }
+        if (QCoreApplication *app = QCoreApplication::instance()) {
+            QObject::connect(app, &QCoreApplication::aboutToQuit, app, [] {
+                if (taskbar) {
+                    taskbar->Release();
+                    taskbar = nullptr;
+                }
+            });
+        }
+        return list;
+    }();
+    return taskbar;
+}
+
+// Removes a normal top-level overlay window from the Windows taskbar without using
+// WS_EX_TOOLWINDOW (which Windows 11's Start menu ignores, leaving the live Start menu above us).
+void hideFromTaskbar(HWND hwnd)
+{
+    if (!hwnd || !IsWindow(hwnd))
+        return;
+    if (ITaskbarList *taskbar = cachedTaskbarList())
+        taskbar->DeleteTab(hwnd);
+}
+
+std::optional<WindowNode> clipWindowTree(const WindowNode &node, const QPoint &origin, const QRect &bounds)
+{
+    const QRect rect = node.rect.translated(-origin) & bounds;
+    if (rect.isEmpty())
+        return std::nullopt;
+    WindowNode clipped;
+    clipped.rect = rect;
+    for (const WindowNode &child : node.children) {
+        if (auto sub = clipWindowTree(child, origin, rect))
+            clipped.children.append(std::move(*sub));
+    }
+    return clipped;
+}
 
 std::array<QPointF, 8> handleCenters(const QRectF &r)
 {
@@ -77,7 +129,7 @@ QRect toolbarGeometry(const CaptureToolbar &toolbar, const QRect &bounds, const 
 } // namespace
 
 SelectionOverlay::SelectionOverlay(QScreen *screen, const QPixmap &shot, const QList<WindowNode> &windows)
-    : QWidget(nullptr, Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint | Qt::Tool)
+    : QWidget(nullptr, Qt::Window | Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint)
     , m_screen(screen)
     , m_showMagnifier(Config::showMagnifier())
     , m_confirmAction(configuredConfirmAction())
@@ -95,18 +147,9 @@ SelectionOverlay::SelectionOverlay(QScreen *screen, const QPixmap &shot, const Q
     // translates global physical window rects into this screen's physical space.
     const QPoint origin = screen->geometry().topLeft();
     const QRect bounds = m_image.rect();
-    for (WindowNode node : windows) {
-        node.rect = node.rect.translated(-origin) & bounds;
-        if (node.rect.isEmpty())
-            continue;
-        QList<QRect> children;
-        for (const QRect &child : std::as_const(node.children)) {
-            const QRect local = child.translated(-origin) & node.rect;
-            if (!local.isEmpty())
-                children.append(local);
-        }
-        node.children = children;
-        m_windows.append(node);
+    for (const WindowNode &node : windows) {
+        if (auto clipped = clipWindowTree(node, origin, bounds))
+            m_windows.append(std::move(*clipped));
     }
 
     buildToolbar();
@@ -149,9 +192,11 @@ void SelectionOverlay::setPassive(bool passive)
         m_state = State::Hover;
         m_selection = QRect();
         m_hover = QRect();
+        m_hoverDepth = 0;
         m_annotations.clear();
         m_toolbar->hide();
     } else if (m_cursorInside) {
+        m_hoverDepth = 0;
         m_hover = regionAt(m_cursor);
     }
     update();
@@ -192,6 +237,11 @@ CaptureAction SelectionOverlay::confirmAction() const
     return m_autoAction.value_or(m_confirmAction);
 }
 
+void SelectionOverlay::warmUp()
+{
+    (void)cachedTaskbarList();
+}
+
 CaptureAction SelectionOverlay::configuredConfirmAction()
 {
     switch (Config::confirmAction()) {
@@ -222,17 +272,28 @@ QRectF SelectionOverlay::toLogical(const QRect &physical) const
     return QRectF(physical.x() / m_dpr, physical.y() / m_dpr, physical.width() / m_dpr, physical.height() / m_dpr);
 }
 
+QList<QRect> SelectionOverlay::hoverRegionsAt(const QPoint &pos) const
+{
+    QList<QRect> regions = regionsAt(m_windows, pos);
+    const QRect full = m_image.rect();
+    if (!full.isEmpty() && !regions.contains(full))
+        regions.append(full);
+    return regions;
+}
+
 QRect SelectionOverlay::regionAt(const QPoint &pos) const
 {
-    const QRect region = smallestRegionAt(m_windows, pos);
-    return region.isEmpty() ? m_image.rect() : region;
+    const QList<QRect> regions = hoverRegionsAt(pos);
+    if (regions.isEmpty())
+        return m_image.rect();
+    return regions.at(qBound(0, m_hoverDepth, int(regions.size()) - 1));
 }
 
 QRect SelectionOverlay::currentRegion() const
 {
     switch (m_state) {
     case State::Hover:
-        return m_passive ? QRect() : m_hover;
+        return (m_passive || m_freeform) ? QRect() : m_hover;
     case State::Dragging:
         return m_dragMoved ? m_selection : m_hover;
     default:
@@ -320,6 +381,7 @@ void SelectionOverlay::resetToHover()
     m_selection = QRect();
     m_lasso = QPainterPath();
     m_lassoPoints.clear();
+    m_hoverDepth = 0;
     m_hover = regionAt(m_cursor);
     selectAnnotation(-1);
     m_annotations.clear();
@@ -713,16 +775,32 @@ void SelectionOverlay::paintEvent(QPaintEvent *)
 
     const QRect region = currentRegion();
     const QRectF r = toLogical(region);
-    QPainterPath dim;
-    dim.addRect(rect());
     QPainterPath hole;
-    if (!m_lasso.isEmpty())
+    if (!m_lasso.isEmpty()) {
         hole = QTransform::fromScale(1.0 / m_dpr, 1.0 / m_dpr).map(m_lasso);
-    else if (!region.isEmpty())
-        hole.addRect(r);
-    if (!hole.isEmpty())
+        QPainterPath dim;
+        dim.addRect(rect());
         dim = dim.subtracted(hole);
-    p.fillPath(dim, kDim);
+        p.fillPath(dim, kDim);
+    } else if (region.isEmpty()) {
+        p.fillRect(rect(), kDim);
+    } else {
+        // Four axis-aligned strips avoid QPainterPath boolean subtraction on every mouse move.
+        const QRectF full(rect());
+        const QRectF cutout = r.intersected(full);
+        if (cutout.isEmpty()) {
+            p.fillRect(full, kDim);
+        } else {
+            if (cutout.top() > full.top())
+                p.fillRect(QRectF(full.left(), full.top(), full.width(), cutout.top() - full.top()), kDim);
+            if (cutout.bottom() < full.bottom())
+                p.fillRect(QRectF(full.left(), cutout.bottom(), full.width(), full.bottom() - cutout.bottom()), kDim);
+            if (cutout.left() > full.left())
+                p.fillRect(QRectF(full.left(), cutout.top(), cutout.left() - full.left(), cutout.height()), kDim);
+            if (cutout.right() < full.right())
+                p.fillRect(QRectF(cutout.right(), cutout.top(), full.right() - cutout.right(), cutout.height()), kDim);
+        }
+    }
     if (m_state == State::Lassoing && m_lassoPoints.size() > 1) {
         p.save();
         p.setRenderHint(QPainter::Antialiasing);
@@ -836,6 +914,10 @@ void SelectionOverlay::drawSizeLabel(QPainter &p, const QRect &region) const
     box.moveBottomLeft(QPointF(r.left(), r.top() - 4));
     if (box.top() < 0)
         box.moveTopLeft(QPointF(r.left() + 4, r.top() + 4));
+    if (box.right() > width() - 4)
+        box.moveRight(width() - 4);
+    if (box.left() < 4)
+        box.moveLeft(4);
 
     p.save();
     p.setRenderHint(QPainter::Antialiasing);
@@ -1023,21 +1105,29 @@ void SelectionOverlay::mousePressEvent(QMouseEvent *event)
         update();
         return;
     }
+    const bool keepHover = (m_state == State::Hover && !m_hover.isEmpty() && m_hover.contains(pos));
     m_state = State::Dragging;
     m_dragMoved = false;
-    m_hover = regionAt(pos);
+    if (!keepHover) {
+        m_hoverDepth = 0;
+        m_hover = regionAt(pos);
+    }
     update();
 }
 
 void SelectionOverlay::mouseMoveEvent(QMouseEvent *event)
 {
+    const QPoint previous = m_cursor;
     m_cursor = toPhysical(event->position());
     m_cursorInside = true;
 
     switch (m_state) {
     case State::Hover:
-        if (!m_passive)
+        if (!m_passive) {
+            if (m_cursor != previous)
+                m_hoverDepth = 0;
             m_hover = regionAt(m_cursor);
+        }
         break;
     case State::Dragging:
         if (!m_dragMoved && (m_cursor - m_pressPos).manhattanLength() >= kDragThreshold)
@@ -1162,6 +1252,25 @@ void SelectionOverlay::mouseDoubleClickEvent(QMouseEvent *event)
     if (event->button() == Qt::LeftButton && m_state == State::Selected && m_toolbar->tool() == Tool::None
         && m_selection.contains(toPhysical(event->position())))
         trigger(confirmAction());
+}
+
+void SelectionOverlay::wheelEvent(QWheelEvent *event)
+{
+    if (m_state != State::Hover || m_passive || m_freeform || !m_cursorInside) {
+        QWidget::wheelEvent(event);
+        return;
+    }
+    const int delta = event->angleDelta().y();
+    if (delta == 0)
+        return;
+    const QList<QRect> regions = hoverRegionsAt(m_cursor);
+    if (regions.size() <= 1)
+        return;
+    const int step = delta < 0 ? 1 : -1; // scroll down: deeper/parent layers; up: back to topmost
+    m_hoverDepth = qBound(0, m_hoverDepth + step, int(regions.size()) - 1);
+    m_hover = regions.at(m_hoverDepth);
+    event->accept();
+    update();
 }
 
 void SelectionOverlay::keyPressEvent(QKeyEvent *event)
@@ -1347,11 +1456,13 @@ bool SelectionOverlay::eventFilter(QObject *watched, QEvent *event)
 void SelectionOverlay::showEvent(QShowEvent *event)
 {
     QWidget::showEvent(event);
+    hideFromTaskbar(reinterpret_cast<HWND>(winId()));
     const QPoint global = QCursor::pos();
     if (!m_screen->geometry().contains(global))
         return;
     m_cursor = toPhysical(QPointF(global - m_screen->geometry().topLeft()));
     m_cursorInside = true;
+    m_hoverDepth = 0;
     m_hover = regionAt(m_cursor);
     activateWindow();
     setFocus();

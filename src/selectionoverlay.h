@@ -45,6 +45,8 @@ public:
     void preselect(const QRect &physicalRegion);
     ScreenshotArea captureArea() const;
     static CaptureAction configuredConfirmAction();
+    // Pre-initializes Windows taskbar COM interface after app startup so the first capture is instant.
+    static void warmUp();
 
     // Freeform: the region is drawn by hand; outside the shape the result is transparent.
     // F toggles it while choosing a region.
@@ -66,6 +68,7 @@ protected:
     void mouseMoveEvent(QMouseEvent *event) override;
     void mouseReleaseEvent(QMouseEvent *event) override;
     void mouseDoubleClickEvent(QMouseEvent *event) override;
+    void wheelEvent(QWheelEvent *event) override;
     void keyPressEvent(QKeyEvent *event) override;
     void showEvent(QShowEvent *event) override;
     void enterEvent(QEnterEvent *event) override;
@@ -79,6 +82,7 @@ private:
     void buildToolbar();
     QPoint toPhysical(const QPointF &logical) const;
     QRectF toLogical(const QRect &physical) const;
+    QList<QRect> hoverRegionsAt(const QPoint &pos) const;
     QRect regionAt(const QPoint &pos) const;
     QRect currentRegion() const;
     int edgesAt(const QPointF &pos) const;
@@ -144,6 +148,7 @@ private:
     QPolygonF m_lassoPoints;  // being drawn
     QPainterPath m_lasso;     // the finished shape (physical pixels); empty: rectangle
     QRect m_hover;
+    int m_hoverDepth = 0;
     QPoint m_cursor;
     QPoint m_pressPos;
     QRect m_pressSelection;

@@ -58,7 +58,7 @@ qt_add_library(jieying_core STATIC
 )
 target_include_directories(jieying_core PUBLIC src)
 # windowsapp: WinRT (Windows.Media.Ocr) used through the SDK's C++/WinRT headers.
-target_link_libraries(jieying_core PUBLIC Qt6::Widgets Qt6::Concurrent Qt6::Network Qt6::Svg crypt32 dwmapi windowsapp
+target_link_libraries(jieying_core PUBLIC Qt6::Widgets Qt6::Concurrent Qt6::Network Qt6::Svg crypt32 dwmapi ole32 oleaut32 windowsapp
                                         mfplat mfreadwrite mfuuid propsys d3d11 dxgi)
 target_compile_definitions(jieying_core PUBLIC WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(jieying_core PRIVATE ${JIEYING_WARNINGS})

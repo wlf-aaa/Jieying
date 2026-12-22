@@ -1079,6 +1079,92 @@ void testHighDpiRender()
     }
 }
 
+void testWindowSelectionLayers()
+{
+    // 1. Z-order tree hit-testing: topmost child beats a smaller covered sibling behind it.
+    const QRect topWindow(100, 100, 400, 300);
+    const QRect frontChild(120, 120, 260, 220);
+    const QRect coveredSmallerChild(180, 180, 80, 60);
+    const QRect behindWindow(50, 50, 600, 500);
+    const QList<WindowNode> tree = {
+        WindowNode{topWindow, {WindowNode{frontChild, {}}, WindowNode{coveredSmallerChild, {}}}},
+        WindowNode{behindWindow, {}},
+    };
+    const QPoint overlapPos(200, 200);
+    check(smallestRegionAt(tree, overlapPos) == frontChild,
+          "window selection: topmost child wins over a smaller covered sibling underneath");
+    const QList<QRect> chain = regionsAt(tree, overlapPos);
+    check(chain == QList<QRect>({frontChild, topWindow, behindWindow}),
+          "window selection: regionsAt orders innermost -> parent -> underlying window");
+
+    // 2. Shell full-work-area overlay clustering (Windows 11 Start menu + Phone Link companion):
+    //    backdrop button is dropped, stacked Start parts merge into one card, companion stays separate.
+    const QRect workArea(0, 0, 1920, 1032);
+    const QList<QRect> startParts = {
+        QRect(0, 0, 1920, 1032),       // CloseStartAccessibleButton backdrop
+        QRect(440, 170, 720, 32),      // SearchBoxToggleButton
+        QRect(1170, 170, 32, 32),      // ShowHideCompanion
+        QRect(400, 215, 830, 725),     // TopLevelRoot
+        QRect(400, 940, 830, 75),      // UserControl
+        QRect(1242, 148, 274, 867),    // Phone Link companion card
+    };
+    const QList<WindowNode> cards = groupOverlayRegions(startParts, workArea);
+    const QRect expectedStart(400, 170, 830, 845);
+    const QRect expectedCompanion(1242, 148, 274, 867);
+    check(cards.size() == 2 && cards[0].rect == expectedStart && cards[1].rect == expectedCompanion,
+          "window selection: Start menu and companion panel cluster into separate cards without backdrop");
+
+    QList<WindowNode> desktopWithStart = cards;
+    desktopWithStart.append(WindowNode{QRect(20, 20, 1800, 980), {}}); // window behind Start menu
+    check(smallestRegionAt(desktopWithStart, {600, 500}) == expectedStart,
+          "window selection: hovering Start menu picks Start menu card above underlying window");
+    check(smallestRegionAt(desktopWithStart, {1350, 500}) == expectedCompanion,
+          "window selection: hovering companion panel picks companion card");
+    check(smallestRegionAt(desktopWithStart, {100, 500}) == QRect(20, 20, 1800, 980),
+          "window selection: transparent margins outside Start menu fall through to underlying window");
+
+    // 3. SelectionOverlay hover + mouse-wheel layer cycling + click confirmation.
+    QScreen *screen = QGuiApplication::primaryScreen();
+    const qreal dpr = screen->devicePixelRatio();
+    const QPoint origin = screen->geometry().topLeft();
+    const QRect screenPhys(origin, screen->geometry().size() * dpr);
+    const QRect cardRect(origin + QPoint(120, 100) * dpr, QSize(220, 180) * dpr);
+    const QRect behindRect(origin + QPoint(60, 60) * dpr, QSize(420, 320) * dpr);
+    const QList<WindowNode> overlayWindows = {
+        WindowNode{cardRect, {}},
+        WindowNode{behindRect, {}},
+    };
+    SelectionOverlay overlay(screen, makeShot(screenPhys.size()), overlayWindows);
+    overlay.show();
+    check(QTest::qWaitForWindowExposed(&overlay), "window selection: overlay exposed");
+
+    const QPoint probe(200, 180);
+    QMouseEvent move(QEvent::MouseMove, probe, overlay.mapToGlobal(probe), Qt::NoButton, Qt::NoButton, Qt::NoModifier);
+    QApplication::sendEvent(&overlay, &move);
+    check(overlay.captureArea().bounds == cardRect.translated(-origin),
+          "window selection: hovering snaps to topmost card by default");
+
+    // Scroll wheel down to step to the underlying window, then click to confirm that layer.
+    QWheelEvent down(probe, overlay.mapToGlobal(probe), {}, {0, -120}, Qt::NoButton,
+                     Qt::NoModifier, Qt::NoScrollPhase, false);
+    QApplication::sendEvent(&overlay, &down);
+    check(overlay.captureArea().bounds == behindRect.translated(-origin),
+          "window selection: scrolling wheel down steps to the underlying window");
+    QTest::mouseClick(&overlay, Qt::LeftButton, {}, probe);
+    check(overlay.captureArea().bounds == behindRect.translated(-origin),
+          "window selection: clicking confirms the wheel-selected layer");
+
+    // Freeform hover does not show a stale rectangular window highlight.
+    QTest::mouseClick(&overlay, Qt::RightButton, {}, probe); // reset to Hover
+    QTest::keyClick(&overlay, Qt::Key_F);
+    const QPoint moved = probe + QPoint(10, 10);
+    QMouseEvent moveFreeform(QEvent::MouseMove, moved, overlay.mapToGlobal(moved), Qt::NoButton, Qt::NoButton,
+                             Qt::NoModifier);
+    QApplication::sendEvent(&overlay, &moveFreeform);
+    check(overlay.captureArea().bounds.isEmpty(),
+          "window selection: freeform hover hides rectangular window snap");
+}
+
 int main(int argc, char *argv[])
 {
     qputenv("QT_QPA_PLATFORM", "offscreen");
@@ -1195,6 +1281,7 @@ int main(int argc, char *argv[])
     testRestoreAfterClosingAllPins();
     testRulerAndFreeform(out);
     testHighDpiRender();
+    testWindowSelectionLayers();
 
     std::printf("%s (%d failure%s)\n", failures ? "FAILED" : "OK", failures, failures == 1 ? "" : "s");
     return failures ? 1 : 0;

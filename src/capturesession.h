@@ -32,11 +32,14 @@ signals:
     void finished();
 
 private:
+    SelectionOverlay *createOverlay(QScreen *screen, const QPixmap &shot, const QList<WindowNode> &windows);
     void closeOverlays();
     void finish();
 
     std::optional<CaptureAction> m_autoAction;
     QRect m_preselection;
     QList<QPointer<SelectionOverlay>> m_overlays;
+    bool m_freeform = false;
+    bool m_selectionActive = false;
     bool m_finished = false;
 };

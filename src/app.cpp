@@ -88,6 +88,7 @@ bool App::init()
         notify(tr("快捷键 %1 已被其他程序占用，可在托盘菜单「设置」里更换。").arg(names.join(QStringLiteral("、"))));
     }
     configureFullscreenHotkeyPause(Config::pauseHotkeysInFullscreen());
+    QTimer::singleShot(300, this, [] { SelectionOverlay::warmUp(); });
     return true;
 }
 
@@ -155,7 +156,7 @@ void App::createTray()
 
     connect(m_tray, &QSystemTrayIcon::activated, this, [this](QSystemTrayIcon::ActivationReason reason) {
         if (reason == QSystemTrayIcon::Trigger)
-            QTimer::singleShot(kMenuCloseDelayMs, this, [this] { startCapture(); });
+            startCapture();
     });
     updateTrayTexts();
     m_tray->show();
